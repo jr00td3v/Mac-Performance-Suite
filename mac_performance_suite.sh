@@ -1,589 +1,656 @@
 #!/usr/bin/env bash
 # ==============================================================================
-#                    JR00TD3V | MAC PERFORMANCE SUITE
+#                    MAC PERFORMANCE DIAGNOSTICS SUITE
 # ==============================================================================
-# Author       : jr00td3v
-# Version      : 3.1.0 (Enterprise Diagnostics Edition)
-# Platform     : macOS (Apple Silicon & Intel)
-# Mode         : ENTERPRISE BENCHMARK & HARDWARE TELEMETRY
-# Year         : 2026
+# Purpose      : Bounded, sequential performance diagnostics for macOS.
+# Platform     : macOS (Apple Silicon and Intel)
+# Shell        : Bash 3.2+
+# Dependencies : Python 3.6+ (standard library only); Swift compiler is optional
+#                and is required only for the native Metal GPU test.
 # ==============================================================================
-# LEGAL NOTICE, INTELLECTUAL PROPERTY AND INTERNAL USAGE LICENSE
+# SAFETY AND MEASUREMENT NOTICE
 # ==============================================================================
-# Copyright (c) 2026 jr00td3v. All rights reserved.
-#
-# 1. INTELLECTUAL PROPERTY:
-# This source code, its structural design, algorithms, and visual presentation
-# are the exclusive property of jr00td3v, protected under international copyright
-# conventions, the WIPO treaties, and applicable national intellectual property laws.
-#
-# 2. USAGE RESTRICTIONS & PROPRIETARY LICENSE:
-# Permission is granted solely for local execution and personal evaluation by the
-# authorized operator. Any copying, reproduction, redistribution, modification,
-# reverse engineering, decompilation, publication, sublicensing, or commercial
-# exploitation, in whole or in part, without prior written consent from jr00td3v
-# is STRICTLY PROHIBITED. Removing or altering this legal header is prohibited.
-#
-# 3. DISCLAIMER OF WARRANTIES ("AS-IS"):
-# THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
-#
-# 4. LIMITATION OF LIABILITY:
-# IN NO EVENT SHALL THE AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM,
-# DAMAGES, OR DIRECT, INDIRECT, INCIDENTAL, SPECIAL, OR CONSEQUENTIAL LIABILITY
-# (INCLUDING LOSS OF DATA, COMPONENT WEAR, OR WORK INTERRUPTION) ARISING OUT
-# OF THE USE OR INABILITY TO USE THIS SOFTWARE.
+# This tool performs short, bounded workloads. It does not guarantee zero
+# hardware wear, does not measure physical NAND access, and is not a substitute
+# for Apple Diagnostics, a dedicated memory tester, or a calibrated benchmark.
+# Thermal information is reported only when macOS exposes a throttle indicator;
+# this script does not read physical temperatures or provide active protection.
 # ==============================================================================
 
 set -Eeuo pipefail
 IFS=$'\n\t'
 umask 077
 
-readonly VERSION="3.1.0"
-readonly AUTHOR="jr00td3v"
+readonly APP_NAME="Mac Performance Diagnostics Suite"
+readonly VERSION="1.0.0"
+readonly DEFAULT_DURATION=10
+readonly DEFAULT_RAM_MB=64
+readonly DEFAULT_STORAGE_MB=16
+readonly MIN_FREE_RESERVE_MB=256
+readonly MAX_DURATION=60
+readonly MAX_RAM_MB=128
+readonly MAX_STORAGE_MB=64
+readonly MAX_WORKERS=8
 
-# Baseline Security Boundaries (Default Safe Envelope)
-DEFAULT_MAX_DURATION=60
-DEFAULT_MAX_RAM_MB=512
-DEFAULT_MAX_SSD_MB=64
-readonly MIN_FREE_DISK_MB=512
-
-# Runtime Variables
-DURATION=20
-RAM_MB=128
-SSD_MB=16
+DURATION="$DEFAULT_DURATION"
+RAM_MB="$DEFAULT_RAM_MB"
+STORAGE_MB="$DEFAULT_STORAGE_MB"
 CPU_WORKERS=2
-ENABLE_GPU=true
+WORKERS_EXPLICIT=false
+SKIP_GPU=false
 AUTO_ACCEPT=false
-SECURITY_OVERRIDE=false
-
-PIDS=()
 WORK_DIR=""
-CLEANING=false
-CURSOR_HIDDEN=false
+TMP_BASE=""
+FAILED=false
 
 # ==============================================================================
-# ENTERPRISE EXECUTIVE COLOR PALETTE (256-Color Slate / Steel / Teal / Amber)
+# TERMINAL PRESENTATION
 # ==============================================================================
 if [[ -t 1 ]]; then
-    readonly C_BORDER='\033[38;5;240m'   # Muted Slate Border
-    readonly C_TITLE='\033[38;5;75m'     # Steel Blue Accent
-    readonly C_BRAND='\033[38;5;110m'    # Soft Slate Ice
-    readonly C_TEXT='\033[38;5;253m'     # Crisp Platinum White
-    readonly C_MUTED='\033[38;5;245m'    # Neutral Muted Text
-    readonly C_SUCCESS='\033[38;5;79m'   # Enterprise Emerald / Mint
-    readonly C_WARN='\033[38;5;215m'     # Corporate Soft Amber
-    readonly C_DANGER='\033[38;5;203m'   # Alert Crimson
-    readonly C_VALUE='\033[38;5;152m'    # Cool Cyan / Opal Data
-    readonly BOLD='\033[1m'
-    readonly DIM='\033[2m'
-    readonly NC='\033[0m'
+    C_TITLE=$'\033[38;5;75m'
+    C_TEXT=$'\033[38;5;253m'
+    C_MUTED=$'\033[38;5;245m'
+    C_SUCCESS=$'\033[38;5;79m'
+    C_WARN=$'\033[38;5;215m'
+    C_DANGER=$'\033[38;5;203m'
+    C_BORDER=$'\033[38;5;240m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    NC=$'\033[0m'
 else
-    readonly C_BORDER='' C_TITLE='' C_BRAND='' C_TEXT='' C_MUTED=''
-    readonly C_SUCCESS='' C_WARN='' C_DANGER='' C_VALUE='' BOLD='' DIM='' NC=''
+    C_TITLE="" C_TEXT="" C_MUTED="" C_SUCCESS="" C_WARN=""
+    C_DANGER="" C_BORDER="" BOLD="" DIM="" NC=""
 fi
 
-# Usage Reference
+# ==============================================================================
+# CLI HELPERS AND VALIDATION
+# ==============================================================================
 usage() {
     cat <<EOF
-${C_TITLE}${BOLD}JR00TD3V | MAC PERFORMANCE SUITE v${VERSION}${NC}
-Copyright (c) 2026 ${AUTHOR}. All rights reserved.
+${C_TITLE}${BOLD}${APP_NAME} v${VERSION}${NC}
 
-${BOLD}Usage:${NC} $(basename "$0") [options]
+Usage: $(basename "$0") [options]
 
-${BOLD}Options:${NC}
-  -t <sec>   Benchmark duration (5-$(( SECURITY_OVERRIDE ? 600 : DEFAULT_MAX_DURATION )) s)              [Default: ${DURATION}s]
-  -r <MB>    RAM buffer allocation (32-$(( SECURITY_OVERRIDE ? 4096 : DEFAULT_MAX_RAM_MB )) MB)          [Default: ${RAM_MB} MB]
-  -s <MB>    SSD direct-IO payload (4-$(( SECURITY_OVERRIDE ? 1024 : DEFAULT_MAX_SSD_MB )) MB)          [Default: ${SSD_MB} MB]
-  -w <num>   CPU compute threads (1-max physical/logical) [Default: ${CPU_WORKERS}]
-  -O, -f     ${C_WARN}Override Security Safeguards${NC} (Unlocks high-load thresholds)
-  -n         Disable GPU / Metal compute inspection
-  -y         Non-interactive mode (auto-acknowledge terms)
-  -l         Print full legal notice and license
-  -h         Print this usage reference
+Options:
+  -t <seconds>  CPU benchmark duration (5-${MAX_DURATION}; default ${DEFAULT_DURATION})
+  -r <MB>       Each RAM buffer size (16-${MAX_RAM_MB}; peak about 3x; default ${DEFAULT_RAM_MB})
+  -s <MB>       Storage test payload (4-${MAX_STORAGE_MB}; default ${DEFAULT_STORAGE_MB})
+  -w <threads>  CPU worker threads (1-${MAX_WORKERS}, capped by available CPUs; default 2)
+  -n            Skip the native Metal GPU test
+  -y            Skip the interactive confirmation prompt
+  -h            Show this help
+
+Examples:
+  ./mac_performance_diagnostics.sh
+  ./mac_performance_diagnostics.sh -t 15 -r 96 -s 32
+  ./mac_performance_diagnostics.sh -n -w 4 -y
+
+Safety limits cannot be bypassed. Tests run sequentially to avoid cross-test
+contention. Results are local measurements, not standardized benchmark scores.
 EOF
 }
 
-show_license() {
-    sed -n '11,40p' "$0" | sed 's/^# \{0,1\}//'
+die() {
+    printf '%s[ERROR] %s%s\n' "$C_DANGER" "$1" "$NC" >&2
+    exit 1
 }
 
-# Parse Command-Line Options
-while getopts ":t:r:s:w:Ofnylh" opt; do
+normalize_integer() {
+    local name="$1" value="$2" minimum="$3" maximum="$4"
+    [[ "$value" =~ ^[0-9]{1,3}$ ]] || die "$name must be a whole number."
+    # Force base-10 parsing so values such as 08 are not treated as octal.
+    value=$((10#$value))
+    (( value >= minimum && value <= maximum )) || \
+        die "$name must be between ${minimum} and ${maximum}."
+    printf '%s' "$value"
+}
+
+while getopts ":t:r:s:w:nyh" opt; do
     case "$opt" in
         t) DURATION="$OPTARG" ;;
         r) RAM_MB="$OPTARG" ;;
-        s) SSD_MB="$OPTARG" ;;
-        w) CPU_WORKERS="$OPTARG" ;;
-        O|f) SECURITY_OVERRIDE=true ;;
-        n) ENABLE_GPU=false ;;
+        s) STORAGE_MB="$OPTARG" ;;
+        w) CPU_WORKERS="$OPTARG"; WORKERS_EXPLICIT=true ;;
+        n) SKIP_GPU=true ;;
         y) AUTO_ACCEPT=true ;;
-        l) show_license; exit 0 ;;
         h) usage; exit 0 ;;
-        :) printf "${C_DANGER}[ERROR] Parameter -%s requires an argument.${NC}\n" "$OPTARG" >&2; usage; exit 1 ;;
-        \?) printf "${C_DANGER}[ERROR] Invalid parameter: -%s${NC}\n" "$OPTARG" >&2; usage; exit 1 ;;
+        :) die "Option -${OPTARG} requires an argument." ;;
+        \?) die "Unknown option: -${OPTARG}" ;;
     esac
 done
+shift $((OPTIND - 1))
+(( $# == 0 )) || die "Unexpected positional argument: $1"
 
-# Adjust Safety Caps based on Override Setting
-if [[ "$SECURITY_OVERRIDE" == true ]]; then
-    MAX_DURATION=600
-    MAX_RAM_MB=4096
-    MAX_SSD_MB=1024
-else
-    MAX_DURATION=$DEFAULT_MAX_DURATION
-    MAX_RAM_MB=$DEFAULT_MAX_RAM_MB
-    MAX_SSD_MB=$DEFAULT_MAX_SSD_MB
-fi
-
-validate_range() {
-    local name="$1" val="$2" min="$3" max="$4"
-    if ! [[ "$val" =~ ^[0-9]+$ ]] || (( val < min || val > max )); then
-        printf "${C_DANGER}[SECURITY EXCEPTION] Value for '%s' (%s) out of bounds. Allowed range: %d - %d.${NC}\n" \
-            "$name" "$val" "$min" "$max" >&2
-        exit 1
-    fi
-}
+DURATION=$(normalize_integer "Duration (-t)" "$DURATION" 5 "$MAX_DURATION")
+RAM_MB=$(normalize_integer "RAM buffer (-r)" "$RAM_MB" 16 "$MAX_RAM_MB")
+STORAGE_MB=$(normalize_integer "Storage payload (-s)" "$STORAGE_MB" 4 "$MAX_STORAGE_MB")
+CPU_WORKERS=$(normalize_integer "CPU workers (-w)" "$CPU_WORKERS" 1 "$MAX_WORKERS")
 
 # ==============================================================================
-# SYSTEM & HARDWARE DISCOVERY
+# PLATFORM AND HARDWARE DISCOVERY
 # ==============================================================================
-if [[ "$(uname -s)" != "Darwin" ]]; then
-    printf "${C_DANGER}[CRITICAL] Unsupported platform. This suite exclusively targets macOS Darwin.${NC}\n" >&2
-    exit 1
-fi
+[[ "$(uname -s)" == "Darwin" ]] || die "Unsupported operating system. This suite requires macOS."
+(( EUID != 0 )) || die "Do not run this utility as root or through sudo."
 
-if (( EUID == 0 )) && [[ "$SECURITY_OVERRIDE" == false ]]; then
-    printf "${C_DANGER}[SECURITY ALERT] Executing as root is restricted to prevent system risks.${NC}\n" >&2
-    printf "${C_WARN}Use -O to override if root benchmarking is strictly required by policy.${NC}\n" >&2
-    exit 1
-fi
-
-for cmd in sysctl python3 df mktemp awk; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        printf "${C_DANGER}[ERROR] Required system binary missing: %s${NC}\n" "$cmd" >&2
-        exit 1
-    fi
+for required_command in sysctl python3 mktemp nice pmset; do
+    command -v "$required_command" >/dev/null 2>&1 || \
+        die "Required command not found: ${required_command}"
 done
 
-# Hardware Telemetry Resolution
-CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo 1)
-RAW_MODEL=$(sysctl -n hw.model 2>/dev/null || echo "Mac")
-CPU_BRAND=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon / Intel")
-TOTAL_RAM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 4294967296)
-TOTAL_RAM_GB=$(( TOTAL_RAM_BYTES / 1073741824 ))
-
-# Human-Readable Model Refinement
-MARKETING_NAME=""
-if command -v system_profiler >/dev/null 2>&1; then
-    MARKETING_NAME=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Name/ {print $2}' | xargs)
+CPU_COUNT=$(sysctl -n hw.ncpu 2>/dev/null || printf '1')
+[[ "$CPU_COUNT" =~ ^[0-9]+$ ]] || CPU_COUNT=1
+(( CPU_COUNT >= 1 )) || CPU_COUNT=1
+WORKER_LIMIT="$CPU_COUNT"
+(( WORKER_LIMIT <= MAX_WORKERS )) || WORKER_LIMIT="$MAX_WORKERS"
+if (( CPU_WORKERS > WORKER_LIMIT )); then
+    if [[ "$WORKERS_EXPLICIT" == true ]]; then
+        die "Requested workers exceed the supported limit (${WORKER_LIMIT})."
+    fi
+    CPU_WORKERS="$WORKER_LIMIT"
 fi
-if [[ -n "$MARKETING_NAME" ]]; then
-    DISPLAY_MODEL="${MARKETING_NAME} (${RAW_MODEL})"
+
+HARDWARE_MODEL=$(sysctl -n hw.model 2>/dev/null || printf 'Unknown Mac model')
+CPU_MODEL=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)
+[[ -n "$CPU_MODEL" ]] || CPU_MODEL="Apple Silicon / model string unavailable"
+TOTAL_RAM_BYTES=$(sysctl -n hw.memsize 2>/dev/null || printf '0')
+[[ "$TOTAL_RAM_BYTES" =~ ^[0-9]+$ ]] || TOTAL_RAM_BYTES=0
+if (( TOTAL_RAM_BYTES > 0 )); then
+    TOTAL_RAM_GB=$(( TOTAL_RAM_BYTES / 1073741824 ))
+    RAM_PEAK_BYTES=$(( RAM_MB * 3 * 1024 * 1024 ))
+    RAM_BUDGET_BYTES=$(( TOTAL_RAM_BYTES / 10 ))
+    (( RAM_PEAK_BYTES <= RAM_BUDGET_BYTES )) || \
+        die "The selected RAM test could allocate about three times -r, exceeding 10% of detected physical memory. Reduce -r."
 else
-    DISPLAY_MODEL="${RAW_MODEL}"
+    TOTAL_RAM_GB="Unknown"
 fi
+MACOS_VERSION=$(sw_vers -productVersion 2>/dev/null || printf 'Unknown')
 
-validate_range "Duration (-t)" "$DURATION" 5 "$MAX_DURATION"
-validate_range "Memory (-r)" "$RAM_MB" 32 "$MAX_RAM_MB"
-validate_range "SSD payload (-s)" "$SSD_MB" 4 "$MAX_SSD_MB"
-validate_range "CPU workers (-w)" "$CPU_WORKERS" 1 "$CORES"
-
-# Apple Silicon & Intel Thermal Governor Inspection
-THERMAL_STATUS="Normal (Optimal)"
-IS_THERMAL_CRITICAL=false
-
-# Intel Check
-INTEL_THERM=$(sysctl -n machdep.xcpm.cpu_thermal_level 2>/dev/null || echo "0")
-if [[ "$INTEL_THERM" =~ ^[0-9]+$ ]] && (( INTEL_THERM > 70 )); then
-    THERMAL_STATUS="Critical Throttle (${INTEL_THERM}%)"
-    IS_THERMAL_CRITICAL=true
-fi
-
-# Apple Silicon Check via pmset
-if command -v pmset >/dev/null 2>&1; then
-    if pmset -g therm 2>/dev/null | grep -q "CPU_Speed_Limit.*<.*100"; then
-        THERMAL_STATUS="Thermal Throttling Detected"
-        IS_THERMAL_CRITICAL=true
-    fi
-fi
-
-if [[ "$IS_THERMAL_CRITICAL" == true ]]; then
-    if [[ "$SECURITY_OVERRIDE" == false ]]; then
-        printf "${C_DANGER}[THERMAL PROTECTION] Elevated core temperature detected. Benchmark aborted.${NC}\n" >&2
-        printf "${C_WARN}Allow components to cool down or use -O to bypass.${NC}\n" >&2
-        exit 1
-    else
-        THERMAL_STATUS="${C_WARN}Elevated (Override Active)${NC}"
-    fi
-fi
-
-# Disk Space Validation
+# ==============================================================================
+# TEMPORARY WORKSPACE AND CLEANUP
+# ==============================================================================
 TMP_BASE="${TMPDIR:-/tmp}"
 TMP_BASE="${TMP_BASE%/}"
-if [[ ! -d "$TMP_BASE" || ! -w "$TMP_BASE" ]]; then
-    printf "${C_DANGER}[STORAGE] Temporary filesystem unwritable: %s${NC}\n" "$TMP_BASE" >&2
-    exit 1
-fi
+[[ -n "$TMP_BASE" ]] || TMP_BASE="/tmp"
+[[ "$TMP_BASE" == /* ]] || die "TMPDIR must be an absolute path."
+[[ -d "$TMP_BASE" && -w "$TMP_BASE" ]] || die "Temporary directory is not writable: ${TMP_BASE}"
 
-FREE_DISK_MB=$(df -m "$TMP_BASE" | awk 'NR==2 {print $4}')
-if ! [[ "$FREE_DISK_MB" =~ ^[0-9]+$ ]] || (( FREE_DISK_MB < MIN_FREE_DISK_MB )); then
-    printf "${C_DANGER}[STORAGE SHIELD] Insufficient free space (%s MB). Minimum: %d MB.${NC}\n" \
-        "$FREE_DISK_MB" "$MIN_FREE_DISK_MB" >&2
-    exit 1
-fi
+WORK_DIR=$(mktemp -d "${TMP_BASE}/macperf.XXXXXXXX") || die "Unable to create a private temporary directory."
 
-# Isolated Directory Sandbox (0700)
-WORK_DIR=$(mktemp -d "${TMP_BASE}/jr00td3v_safe.XXXXXXXXXX")
-
-# Async Pre-fetch of GPU Metadata to eliminate post-benchmark lag
-if [[ "$ENABLE_GPU" == true ]] && command -v system_profiler >/dev/null 2>&1; then
-    (
-        system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '
-            /Chipset Model|Modelo de chipset/ {model=$2}
-            /Metal/ {metal=$2}
-            /Total Number of Cores|Número total de núcleos/ {if(!cores) cores=$2}
-            END {
-                if (!model) model="Apple Integrated GPU";
-                if (!metal) metal="Supported";
-                if (cores) printf "%s (%s Cores, %s)", model, cores, metal;
-                else printf "%s (%s)", model, metal;
-            }
-        ' > "${WORK_DIR}/gpu_meta.cache"
-    ) &
-fi
-
-# ==============================================================================
-# FAULT-TOLERANT CLEANUP HANDLER
-# ==============================================================================
 cleanup() {
-    if [[ "$CLEANING" == true ]]; then
-        return
-    fi
-    CLEANING=true
+    local exit_status=$?
     trap - EXIT INT TERM HUP
-
-    if [[ "$CURSOR_HIDDEN" == true && -t 1 ]]; then
-        printf '\033[?25h'
+    if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+        rm -rf "$WORK_DIR" || true
     fi
-
-    if (( ${#PIDS[@]} > 0 )); then
-        for pid in "${PIDS[@]}"; do
-            if kill -0 "$pid" 2>/dev/null; then
-                kill -TERM "$pid" 2>/dev/null || true
-            fi
-        done
-        for pid in "${PIDS[@]}"; do
-            wait "$pid" 2>/dev/null || true
-        done
-    fi
-
-    if [[ -n "$WORK_DIR" && -d "$WORK_DIR" && "$WORK_DIR" == "${TMP_BASE}/jr00td3v_safe."* ]]; then
-        rm -rf -- "$WORK_DIR"
-    fi
+    exit "$exit_status"
 }
-
-on_interrupt() {
-    printf "\n${C_WARN}[!] Interrupted by operator. Aborting background routines...${NC}\n"
-    cleanup
-    printf "${C_SUCCESS}[✓] Resources deallocated and workspace restored.${NC}\n"
-    exit 130
-}
-
 trap cleanup EXIT
-trap on_interrupt INT TERM HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ==============================================================================
-# EXECUTIVE CONSOLE UI & HARDWARE CARD
+# THERMAL THROTTLING INDICATOR
 # ==============================================================================
-[[ -t 1 ]] && clear 2>/dev/null || true
+# pmset exposes a scheduler/CPU speed limit on some macOS versions. This is a
+# throttle indicator, not a physical temperature measurement.
+read_thermal_limit() {
+    pmset -g therm 2>/dev/null | awk -F= '
+        /CPU_Speed_Limit/ {
+            value = $2
+            gsub(/[[:space:]]/, "", value)
+            if (value ~ /^[0-9]+$/) print value
+            exit
+        }
+    '
+}
 
-printf "${C_TITLE}"
-cat <<'EOF'
-     ██╗██████╗  ██████╗  ██████╗ ████████╗██████╗ ██████╗ ██╗   ██╗
-     ██║██╔══██╗██╔═████╗██╔═████╗╚══██╔══╝██╔══██╗╚════██╗██║   ██║
-     ██║██████╔╝██║██╔██║██║██╔██║   ██║   ██║  ██║ █████╔╝██║   ██║
-██   ██║██╔══██╗████╔╝██║████╔╝██║   ██║   ██║  ██║ ╚═══██╗╚██╗ ██╔╝
-╚█████╔╝██║  ██║╚██████╔╝╚██████╔╝   ██║   ██████╔╝██████╔╝ ╚████╔╝ 
- ╚════╝ ╚═╝  ╚═╝ ╚═════╝  ╚═════╝    ╚═╝   ╚═════╝ ╚═════╝   ╚═══╝  
-EOF
-printf "${NC}\n"
-
-printf "${C_BORDER}┌────────────────────────────────────────────────────────────────────────┐${NC}\n"
-printf "${C_BORDER}│${NC}  ${BOLD}${C_BRAND}JR00TD3V ENTERPRISE PERFORMANCE SUITE${NC}  ${DIM}v%s (macOS Enterprise)${NC}      ${C_BORDER}│${NC}\n" "$VERSION"
-printf "${C_BORDER}│${NC}  ${DIM}Proprietary Telemetry Engine by %s │ All Rights Reserved${NC}        ${C_BORDER}│${NC}\n" "$AUTHOR"
-printf "${C_BORDER}├────────────────────────────────────────────────────────────────────────┤${NC}\n"
-printf "${C_BORDER}│${NC}  ${C_TITLE}${BOLD}SYSTEM SPECIFICATIONS & ACTIVE PROFILE${NC}                               ${C_BORDER}│${NC}\n"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Hardware Model    :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${DISPLAY_MODEL}"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Processor Units   :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${CPU_BRAND} (${CORES} Cores)"
-printf "${C_BORDER}│${NC}  ${C_MUTED}System Memory     :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${TOTAL_RAM_GB} GB RAM Unified Architecture"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Thermal Governor  :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${THERMAL_STATUS}"
-printf "${C_BORDER}│${NC}                                                                        ${C_BORDER}│${NC}\n"
-printf "${C_BORDER}│${NC}  ${C_TITLE}${BOLD}DIAGNOSTIC TEST PARAMETERS${NC}                                            ${C_BORDER}│${NC}\n"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Workload Target   :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${DURATION} Seconds"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Compute Workers   :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${CPU_WORKERS} Threads (Nice +10 background priority)"
-printf "${C_BORDER}│${NC}  ${C_MUTED}RAM Buffer Vector :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${RAM_MB} MB Allocated Memory"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Storage IO Engine :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${SSD_MB} MB Direct-IO (F_NOCACHE bypass)"
-printf "${C_BORDER}│${NC}  ${C_MUTED}GPU Acceleration  :${NC} %-50.50s ${C_BORDER}│${NC}\n" "$( [[ "$ENABLE_GPU" == true ]] && echo "Enabled (Metal Architecture)" || echo "Disabled" )"
-if [[ "$SECURITY_OVERRIDE" == true ]]; then
-printf "${C_BORDER}│${NC}  ${C_MUTED}Security Envelope :${NC} ${C_WARN}%-50.50s${NC} ${C_BORDER}│${NC}\n" "OVERRIDE ACTIVE (High-threshold mode)"
+THERMAL_LIMIT=$(read_thermal_limit || true)
+if [[ "$THERMAL_LIMIT" =~ ^[0-9]+$ ]]; then
+    THERMAL_STATUS="CPU speed limit reported as ${THERMAL_LIMIT}% (pmset)"
+    (( THERMAL_LIMIT >= 100 )) || \
+        die "macOS reports active CPU throttling (${THERMAL_LIMIT}%). Let the system return to normal before benchmarking."
 else
-printf "${C_BORDER}│${NC}  ${C_MUTED}Security Envelope :${NC} ${C_SUCCESS}%-50.50s${NC} ${C_BORDER}│${NC}\n" "ENFORCED (Hardware & Thermal Protection)"
+    THERMAL_STATUS="Not exposed by this macOS configuration"
 fi
-printf "${C_BORDER}└────────────────────────────────────────────────────────────────────────┘${NC}\n\n"
+
+# ==============================================================================
+# STORAGE CAPACITY PREFLIGHT
+# ==============================================================================
+python3 - "$WORK_DIR" "$STORAGE_MB" "$MIN_FREE_RESERVE_MB" <<'PY'
+import shutil
+import sys
+
+work_dir = sys.argv[1]
+payload_mb = int(sys.argv[2])
+reserve_mb = int(sys.argv[3])
+free_bytes = shutil.disk_usage(work_dir).free
+required_bytes = (payload_mb + reserve_mb) * 1024 * 1024
+if free_bytes < required_bytes:
+    print(
+        f"Insufficient free space on the temporary volume: "
+        f"{free_bytes // (1024 * 1024)} MB available; "
+        f"at least {payload_mb + reserve_mb} MB required.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+PY
+
+# ==============================================================================
+# OPTIONAL NATIVE METAL BENCHMARK PREPARATION
+# ==============================================================================
+GPU_READY=false
+GPU_SKIP_REASON="Skipped by configuration"
+
+if [[ "$SKIP_GPU" == false ]]; then
+    if command -v swiftc >/dev/null 2>&1; then
+        cat > "${WORK_DIR}/metal_benchmark.swift" <<'SWIFT'
+import Foundation
+import Metal
+import CoreGraphics
+
+func fail(_ message: String) -> Never {
+    fputs("METAL_ERROR|\(message)\n", stderr)
+    exit(2)
+}
+
+guard let device = MTLCreateSystemDefaultDevice() else {
+    fail("No default Metal device is available.")
+}
+
+let shader = """
+#include <metal_stdlib>
+using namespace metal;
+kernel void fused_multiply_add(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *c [[buffer(2)]],
+    uint index [[thread_position_in_grid]]) {
+    if (index < 262144) {
+        c[index] = fma(a[index], b[index], c[index]);
+    }
+}
+"""
+
+do {
+    let library = try device.makeLibrary(source: shader, options: nil)
+    guard let function = library.makeFunction(name: "fused_multiply_add") else {
+        fail("Metal shader function could not be created.")
+    }
+    let pipeline = try device.makeComputePipelineState(function: function)
+    guard let queue = device.makeCommandQueue() else {
+        fail("Metal command queue could not be created.")
+    }
+
+    let elementCount = 262_144
+    let bufferLength = elementCount * MemoryLayout<Float>.size
+    let usesUnifiedMemory: Bool
+    if #available(macOS 10.15, *) {
+        usesUnifiedMemory = device.hasUnifiedMemory
+    } else {
+        usesUnifiedMemory = false
+    }
+    let storageMode: MTLResourceOptions = usesUnifiedMemory ? .storageModeShared : .storageModeManaged
+    guard let aBuffer = device.makeBuffer(length: bufferLength, options: storageMode),
+          let bBuffer = device.makeBuffer(length: bufferLength, options: storageMode),
+          let cBuffer = device.makeBuffer(length: bufferLength, options: storageMode) else {
+        fail("Metal buffers could not be allocated.")
+    }
+
+    let a = aBuffer.contents().bindMemory(to: Float.self, capacity: elementCount)
+    let b = bBuffer.contents().bindMemory(to: Float.self, capacity: elementCount)
+    let c = cBuffer.contents().bindMemory(to: Float.self, capacity: elementCount)
+    for index in 0..<elementCount {
+        a[index] = 0.5
+        b[index] = 0.25
+        c[index] = 0.0
+    }
+    if !usesUnifiedMemory {
+        let modifiedRange = 0..<bufferLength
+        aBuffer.didModifyRange(modifiedRange)
+        bBuffer.didModifyRange(modifiedRange)
+        cBuffer.didModifyRange(modifiedRange)
+    }
+
+    let threadWidth = max(1, pipeline.threadExecutionWidth)
+    let groupSize = MTLSize(width: threadWidth, height: 1, depth: 1)
+    let groupCount = MTLSize(
+        width: (elementCount + threadWidth - 1) / threadWidth,
+        height: 1,
+        depth: 1
+    )
+
+    let requestedSeconds = CommandLine.arguments.count > 1
+        ? (Double(CommandLine.arguments[1]) ?? 3.0)
+        : 3.0
+    let duration = min(max(requestedSeconds, 1.0), 5.0)
+    let start = ProcessInfo.processInfo.systemUptime
+    var dispatches = 0
+
+    while ProcessInfo.processInfo.systemUptime - start < duration {
+        guard let commandBuffer = queue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            fail("Metal command buffer or encoder could not be created.")
+        }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(aBuffer, offset: 0, index: 0)
+        encoder.setBuffer(bBuffer, offset: 0, index: 1)
+        encoder.setBuffer(cBuffer, offset: 0, index: 2)
+        for _ in 0..<16 {
+            encoder.dispatchThreadgroups(groupCount, threadsPerThreadgroup: groupSize)
+            dispatches += 1
+        }
+        encoder.endEncoding()
+        if !usesUnifiedMemory {
+            guard let blitEncoder = commandBuffer.makeBlitCommandEncoder() else {
+                fail("Metal managed-resource synchronization encoder could not be created.")
+            }
+            blitEncoder.synchronize(resource: cBuffer)
+            blitEncoder.endEncoding()
+        }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+        if commandBuffer.status == .error {
+            fail(commandBuffer.error?.localizedDescription ?? "Metal command buffer failed.")
+        }
+    }
+
+    let elapsed = max(ProcessInfo.processInfo.systemUptime - start, 0.000001)
+    let expected = 0.125 * Float(dispatches)
+    let actual = c[0]
+    let tolerance = max(0.01, abs(expected) * 0.0001)
+    guard abs(actual - expected) <= tolerance else {
+        fail("GPU output validation failed.")
+    }
+
+    let operations = Double(elementCount) * 2.0 * Double(dispatches)
+    let gflops = operations / elapsed / 1_000_000_000.0
+    print("\(device.name)|\(dispatches)|\(elapsed)|\(gflops)")
+} catch {
+    fail(error.localizedDescription)
+}
+SWIFT
+        if swiftc -O \
+            -framework Metal \
+            -framework Foundation \
+            -framework CoreGraphics \
+            "${WORK_DIR}/metal_benchmark.swift" \
+            -o "${WORK_DIR}/metal_benchmark" \
+            >"${WORK_DIR}/metal_compile.log" 2>&1; then
+            GPU_READY=true
+            GPU_SKIP_REASON=""
+        else
+            GPU_SKIP_REASON="Swift/Metal helper compilation failed"
+            printf '%s[WARN] Native Metal helper could not be compiled:%s\n' "$C_WARN" "$NC" >&2
+            cat "${WORK_DIR}/metal_compile.log" >&2 || true
+        fi
+    else
+        GPU_SKIP_REASON="swiftc is unavailable (Xcode Command Line Tools or Xcode required)"
+    fi
+fi
+
+# ==============================================================================
+# OPERATOR CONFIRMATION
+# ==============================================================================
+printf '\n%s%s%s\n' "$C_TITLE" "$BOLD$APP_NAME v$VERSION" "$NC"
+printf '%sHardware model :%s %s\n' "$C_MUTED" "$NC" "$HARDWARE_MODEL"
+printf '%sCPU            :%s %s (%s logical CPUs)\n' "$C_MUTED" "$NC" "$CPU_MODEL" "$CPU_COUNT"
+printf '%sMemory         :%s %s GB reported\n' "$C_MUTED" "$NC" "$TOTAL_RAM_GB"
+printf '%smacOS          :%s %s\n' "$C_MUTED" "$NC" "$MACOS_VERSION"
+printf '%sThermal status :%s %s\n' "$C_MUTED" "$NC" "$THERMAL_STATUS"
+printf '%sCPU workers    :%s %s\n' "$C_MUTED" "$NC" "$CPU_WORKERS"
+printf '%sProfile        :%s Sequential, bounded workloads\n' "$C_MUTED" "$NC"
+printf '%sCPU / RAM / SSD:%s %ss / %s MB per RAM buffer / %s MB\n' "$C_MUTED" "$NC" "$DURATION" "$RAM_MB" "$STORAGE_MB"
+if [[ "$SKIP_GPU" == true ]]; then
+    printf '%sGPU            :%s Disabled by -n\n' "$C_MUTED" "$NC"
+elif [[ "$GPU_READY" == true ]]; then
+    printf '%sGPU            :%s Native Metal test ready\n' "$C_MUTED" "$NC"
+else
+    printf '%sGPU            :%s Not available (%s)\n' "$C_MUTED" "$NC" "$GPU_SKIP_REASON"
+fi
+printf '\n%sNo thermal or hardware-wear guarantee is made. Do not run during critical work.%s\n' "$C_WARN" "$NC"
 
 if [[ "$AUTO_ACCEPT" == false && -t 0 ]]; then
-    printf "${C_TEXT}Press ${C_SUCCESS}[ENTER]${C_TEXT} to acknowledge baseline profile and begin diagnostics...${NC}"
-    read -r
-    printf "\n"
-fi
-
-if [[ -t 1 ]]; then
-    printf '\033[?25l'
-    CURSOR_HIDDEN=true
+    printf '%sPress Enter to begin, or Ctrl+C to cancel...%s ' "$C_TEXT" "$NC"
+    read -r _
 fi
 
 # ==============================================================================
-# DISPATCH BENCHMARK ENGINES
+# BENCHMARK 1: CPU SHA-256 THROUGHPUT
 # ==============================================================================
+CPU_STATUS="NOT RUN"
+CPU_HASHES="N/A"
+CPU_HASH_RATE="N/A"
+CPU_THROUGHPUT="N/A"
+CPU_ELAPSED="N/A"
 
-# 1. Multi-Core CPU Compute
-printf "${C_TITLE}⠋ [1/4]${NC} ${C_TEXT}Engaging CPU Compute Workers (%d threads, Nice +10)...${NC}\n" "$CPU_WORKERS"
-for (( w=1; w<=CPU_WORKERS; w++ )); do
-    nice -n 10 python3 -c '
-import hashlib, math, sys, time
+printf '\n%s[1/4] CPU SHA-256 throughput...%s\n' "$C_TITLE" "$NC"
+if CPU_RESULT=$(nice -n 10 python3 - "$DURATION" "$CPU_WORKERS" 2>"${WORK_DIR}/cpu.err" <<'PY'
+import concurrent.futures
+import hashlib
+import sys
+import threading
+import time
+
 duration = float(sys.argv[1])
-end = time.monotonic() + duration
-ops = 0
-payload = b"jr00td3v-enterprise-compute-stream-2026"
-while time.monotonic() < end:
-    for i in range(1, 501):
-        _ = math.sqrt(i * 3.14159265) * math.sin(i) + math.cos(i)
-        _ = hashlib.sha256(payload).digest()
-    ops += 500
-    time.sleep(0.001)
-print(ops)
-' "$DURATION" > "${WORK_DIR}/cpu_${w}.log" 2>/dev/null &
-    PIDS+=("$!")
-done
+workers = int(sys.argv[2])
+payload = b"mac-performance-diagnostics-cpu-payload" * 2048
+stop = threading.Event()
 
-# 2. RAM Bandwidth & Integrity Verification
-printf "${C_TITLE}⠋ [2/4]${NC} ${C_TEXT}Allocating isolated RAM buffer & testing bit-integrity (%d MB)...${NC}\n" "$RAM_MB"
-nice -n 10 python3 -c '
-import sys, time
-size_mb = int(sys.argv[1])
-duration = float(sys.argv[2])
-size_bytes = size_mb * 1024 * 1024
+def worker():
+    count = 0
+    while not stop.is_set():
+        hashlib.sha256(payload).digest()
+        count += 1
+    return count
 
-buf_a = bytearray(b"\xAA" * size_bytes)
-buf_b = bytearray(size_bytes)
-mv_a = memoryview(buf_a)
-mv_b = memoryview(buf_b)
+start = time.perf_counter()
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+    futures = [executor.submit(worker) for _ in range(workers)]
+    deadline = start + duration
+    while time.perf_counter() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    hashes = sum(future.result() for future in futures)
+elapsed = max(time.perf_counter() - start, 0.000001)
+hash_rate = hashes / elapsed
+mib_per_second = (hashes * len(payload)) / elapsed / (1024 * 1024)
+print(f"{hashes}|{elapsed:.3f}|{hash_rate:.2f}|{mib_per_second:.2f}")
+PY
+); then
+    IFS='|' read -r CPU_HASHES CPU_ELAPSED CPU_HASH_RATE CPU_THROUGHPUT <<< "$CPU_RESULT"
+    CPU_STATUS="PASS"
+else
+    CPU_STATUS="FAILED"
+    FAILED=true
+    printf '%sCPU test failed. Details: %s%s\n' "$C_DANGER" "${WORK_DIR}/cpu.err" "$NC"
+    cat "${WORK_DIR}/cpu.err" >&2 || true
+fi
 
-end = time.monotonic() + duration
-bytes_copied = 0
-start = time.monotonic()
+# ==============================================================================
+# BENCHMARK 2: RAM PATTERN CHECK AND COPY THROUGHPUT
+# ==============================================================================
+RAM_STATUS="NOT RUN"
+RAM_THROUGHPUT="N/A"
+RAM_PASSES="N/A"
 
-while time.monotonic() < end:
-    mv_b[:] = mv_a
-    mv_a[0] ^= 0xFF
-    mv_a[0] ^= 0xFF
-    bytes_copied += size_bytes
-    time.sleep(0.015)
+printf '%s[2/4] RAM pattern verification and copy throughput...%s\n' "$C_TITLE" "$NC"
+if RAM_RESULT=$(nice -n 10 python3 - "$RAM_MB" 2>"${WORK_DIR}/ram.err" <<'PY'
+import sys
+import time
 
-elapsed = max(time.monotonic() - start, 0.001)
-mb_per_sec = (bytes_copied / (1024 * 1024)) / elapsed
-integrity_ok = (buf_a[0] == 0xAA and buf_b[-1] == 0xAA)
-del mv_a, mv_b, buf_a, buf_b
-print(f"{mb_per_sec:.2f}|{integrity_ok}")
-' "$RAM_MB" "$DURATION" > "${WORK_DIR}/ram.log" 2>/dev/null &
-PIDS+=("$!")
+size_bytes = int(sys.argv[1]) * 1024 * 1024
+source = bytearray(size_bytes)
+destination = bytearray(size_bytes)
+patterns = (0x00, 0xFF, 0xAA, 0x55, 0x33, 0xCC)
 
-# 3. Direct Storage I/O (Bypassing OS Cache via Darwin F_NOCACHE)
-printf "${C_TITLE}⠋ [3/4]${NC} ${C_TEXT}Running physical SSD throughput analysis (Direct I/O, %d MB)...${NC}\n" "$SSD_MB"
-nice -n 10 python3 -c '
-import fcntl, os, sys, tempfile, time
-size_mb = int(sys.argv[1])
+# Verify every byte for several complementary data patterns.
+for pattern in patterns:
+    expected = bytes((pattern,)) * size_bytes
+    source[:] = expected
+    if source != expected:
+        raise SystemExit(f"Source pattern verification failed: 0x{pattern:02X}")
+    destination[:] = source
+    if destination != expected:
+        raise SystemExit(f"Copy verification failed: 0x{pattern:02X}")
+
+# Measure repeated full-buffer copies after the integrity pass.
+passes = 8
+start = time.perf_counter()
+for _ in range(passes):
+    destination[:] = source
+elapsed = max(time.perf_counter() - start, 0.000001)
+if destination != source:
+    raise SystemExit("Final full-buffer comparison failed.")
+
+# Count both source reads and destination writes as effective copy traffic.
+traffic_bytes = passes * size_bytes * 2
+mib_per_second = traffic_bytes / elapsed / (1024 * 1024)
+print(f"{mib_per_second:.2f}|{passes}")
+PY
+); then
+    IFS='|' read -r RAM_THROUGHPUT RAM_PASSES <<< "$RAM_RESULT"
+    RAM_STATUS="PASS"
+else
+    RAM_STATUS="FAILED"
+    FAILED=true
+    printf '%sRAM test failed. Details follow:%s\n' "$C_DANGER" "$NC"
+    cat "${WORK_DIR}/ram.err" >&2 || true
+fi
+
+# ==============================================================================
+# BENCHMARK 3: UNCACHED FILE I/O REQUEST (DARWIN F_NOCACHE)
+# ==============================================================================
+SSD_STATUS="NOT RUN"
+SSD_WRITE_RATE="N/A"
+SSD_READ_RATE="N/A"
+SSD_VERIFICATION="NOT VERIFIED"
+
+printf '%s[3/4] Storage file I/O (F_NOCACHE requested)...%s\n' "$C_TITLE" "$NC"
+if SSD_RESULT=$(nice -n 10 python3 - "$STORAGE_MB" "$WORK_DIR" 2>"${WORK_DIR}/storage.err" <<'PY'
+import fcntl
+import hashlib
+import os
+import sys
+import time
+
+size_bytes = int(sys.argv[1]) * 1024 * 1024
 work_dir = sys.argv[2]
-chunk = os.urandom(1048576)
+path = os.path.join(work_dir, "storage-test.bin")
+payload = os.urandom(size_bytes)
+expected_digest = hashlib.sha256(payload).digest()
+fd = None
 
-with tempfile.NamedTemporaryFile(dir=work_dir, delete=True) as f:
-    # Darwin F_NOCACHE (48): Bypass Unified Buffer Cache for real disk speed
+try:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    # F_NOCACHE is Darwin-specific. Fail closed if the request is unsupported.
+    fcntl.fcntl(fd, 48, 1)
+    with os.fdopen(fd, "w+b", buffering=0) as stream:
+        fd = None
+        view = memoryview(payload)
+        written = 0
+        write_start = time.perf_counter()
+        while written < size_bytes:
+            count = stream.write(view[written:])
+            if not count:
+                raise OSError("Short write while writing the storage payload.")
+            written += count
+        stream.flush()
+        os.fsync(stream.fileno())
+        write_elapsed = max(time.perf_counter() - write_start, 0.000001)
+
+        readback = bytearray(size_bytes)
+        read_view = memoryview(readback)
+        stream.seek(0)
+        received = 0
+        read_start = time.perf_counter()
+        while received < size_bytes:
+            count = stream.readinto(read_view[received:])
+            if not count:
+                raise OSError("Unexpected end of file during the storage read test.")
+            received += count
+        read_elapsed = max(time.perf_counter() - read_start, 0.000001)
+
+    actual_digest = hashlib.sha256(readback).digest()
+    if actual_digest != expected_digest:
+        raise SystemExit("Storage read-back integrity check failed.")
+
+    write_mib_s = (size_bytes / (1024 * 1024)) / write_elapsed
+    read_mib_s = (size_bytes / (1024 * 1024)) / read_elapsed
+    print(f"{write_mib_s:.2f}|{read_mib_s:.2f}|PASS")
+finally:
+    if fd is not None:
+        os.close(fd)
     try:
-        fcntl.fcntl(f.fileno(), 48, 1)
-    except Exception:
+        os.unlink(path)
+    except FileNotFoundError:
         pass
-
-    t0 = time.monotonic()
-    for _ in range(size_mb):
-        f.write(chunk)
-    f.flush()
-    os.fsync(f.fileno())
-    t_write = max(time.monotonic() - t0, 0.0001)
-
-    f.seek(0)
-    t1 = time.monotonic()
-    while f.read(1048576):
-        pass
-    t_read = max(time.monotonic() - t1, 0.0001)
-
-write_mb_s = size_mb / t_write
-read_mb_s = size_mb / t_read
-print(f"{write_mb_s:.2f}|{read_mb_s:.2f}")
-' "$SSD_MB" "$WORK_DIR" > "${WORK_DIR}/ssd.log" 2>/dev/null &
-PIDS+=("$!")
-
-# 4. GPU Diagnostics and Vector Matrix Multiplication
-if [[ "$ENABLE_GPU" == true ]]; then
-    printf "${C_TITLE}⠋ [4/4]${NC} ${C_TEXT}Probing Metal graphics pipeline & matrix compute...${NC}\n"
-    (
-        GPU_META_FILE="${WORK_DIR}/gpu_meta.cache"
-        if [[ -s "$GPU_META_FILE" ]]; then
-            GPU_INFO=$(cat "$GPU_META_FILE")
-        else
-            GPU_INFO="Apple Unified GPU (Metal Supported)"
-        fi
-
-        MATRIX_SCORE=$(nice -n 10 python3 -c '
-import random, sys, time
-duration = min(float(sys.argv[1]), 15.0)
-n = 48
-a = [[random.random() for _ in range(n)] for _ in range(n)]
-b = [[random.random() for _ in range(n)] for _ in range(n)]
-end = time.monotonic() + duration
-passes = 0
-t0 = time.monotonic()
-while time.monotonic() < end:
-    c = [[sum(a[i][k] * b[k][j] for k in range(n)) for j in range(n)] for i in range(n)]
-    passes += 1
-    time.sleep(0.01)
-elapsed = max(time.monotonic() - t0, 0.001)
-mflops = (passes * 2 * (n ** 3)) / elapsed / 1e6
-print(f"{mflops:.2f}")
-' "$DURATION" 2>/dev/null || echo "0.00")
-        printf "%s|%s\n" "$GPU_INFO" "$MATRIX_SCORE" > "${WORK_DIR}/gpu.log"
-    ) 2>/dev/null &
-    PIDS+=("$!")
+PY
+); then
+    IFS='|' read -r SSD_WRITE_RATE SSD_READ_RATE SSD_VERIFICATION <<< "$SSD_RESULT"
+    SSD_STATUS="PASS"
 else
-    printf "${C_MUTED}⠸ [4/4] GPU diagnostic phase skipped by user configuration (-n).${NC}\n"
+    SSD_STATUS="FAILED"
+    FAILED=true
+    printf '%sStorage test failed. Details follow:%s\n' "$C_DANGER" "$NC"
+    cat "${WORK_DIR}/storage.err" >&2 || true
 fi
 
 # ==============================================================================
-# ENTERPRISE PROGRESS MONITOR
+# BENCHMARK 4: NATIVE METAL COMPUTE
 # ==============================================================================
-printf "\n${C_BRAND}✦ Telemetry streams synchronized. Real-time metrics sampling active.${NC}\n\n"
+GPU_STATUS="SKIPPED"
+GPU_DEVICE="N/A"
+GPU_GFLOPS="N/A"
+GPU_DISPATCHES="N/A"
 
-START_TS=$(date +%s)
-END_TS=$(( START_TS + DURATION ))
-SPINNER=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
-SPIN_COUNT=${#SPINNER[@]}
-FRAME=0
-BAR_WIDTH=26
-
-while true; do
-    ALIVE=0
-    for pid in "${PIDS[@]}"; do
-        if kill -0 "$pid" 2>/dev/null; then
-            ALIVE=$(( ALIVE + 1 ))
-        fi
-    done
-
-    NOW_TS=$(date +%s)
-    ELAPSED=$(( NOW_TS - START_TS ))
-    REMAINING=$(( END_TS - NOW_TS ))
-    (( REMAINING < 0 )) && REMAINING=0
-
-    PERCENT=$(( ELAPSED * 100 / DURATION ))
-    (( PERCENT > 100 )) && PERCENT=100
-
-    FILLED=$(( PERCENT * BAR_WIDTH / 100 ))
-    EMPTY=$(( BAR_WIDTH - FILLED ))
-
-    BAR_STR=""
-    EMPTY_STR=""
-    (( FILLED > 0 )) && BAR_STR=$(printf "%*s" "$FILLED" "" | tr ' ' '█')
-    (( EMPTY > 0 ))  && EMPTY_STR=$(printf "%*s" "$EMPTY" "" | tr ' ' '░')
-
-    CURRENT_SPIN="${SPINNER[$(( FRAME % SPIN_COUNT ))]}"
-
-    printf "\r${C_TITLE}%s${NC} ${C_BORDER}[${C_TITLE}%s${C_MUTED}%s${C_BORDER}]${NC} ${C_TEXT}%3d%%${NC} ${C_BORDER}│${NC} ${C_VALUE}%02ds left${NC} ${C_BORDER}│${NC} ${C_MUTED}Workers:${NC} ${C_TEXT}%d${NC} " \
-        "$CURRENT_SPIN" "$BAR_STR" "$EMPTY_STR" "$PERCENT" "$REMAINING" "$ALIVE"
-
-    FRAME=$(( FRAME + 1 ))
-
-    if (( ALIVE == 0 || (REMAINING == 0 && ELAPSED >= DURATION + 1) )); then
-        break
+printf '%s[4/4] Native Metal compute...%s\n' "$C_TITLE" "$NC"
+if [[ "$SKIP_GPU" == true ]]; then
+    GPU_SKIP_REASON="Skipped by configuration"
+elif [[ "$GPU_READY" == true ]]; then
+    GPU_DURATION="$DURATION"
+    (( GPU_DURATION > 5 )) && GPU_DURATION=5
+    if GPU_RESULT=$("${WORK_DIR}/metal_benchmark" "$GPU_DURATION" 2>"${WORK_DIR}/metal.err"); then
+        IFS='|' read -r GPU_DEVICE GPU_DISPATCHES GPU_ELAPSED GPU_GFLOPS <<< "$GPU_RESULT"
+        GPU_STATUS="PASS"
+    else
+        GPU_STATUS="FAILED"
+        GPU_SKIP_REASON="Metal execution or output verification failed"
+        FAILED=true
+        cat "${WORK_DIR}/metal.err" >&2 || true
     fi
-    sleep 0.15
-done
-
-for pid in "${PIDS[@]}"; do
-    wait "$pid" 2>/dev/null || true
-done
-
-COMPLETE_BAR=$(printf "%*s" "$BAR_WIDTH" "" | tr ' ' '█')
-printf "\r${C_SUCCESS}✔${NC} ${C_BORDER}[${C_SUCCESS}%s${C_BORDER}]${NC} ${C_SUCCESS}100%%${NC} ${C_BORDER}│${NC} ${C_TEXT}Telemetry phase complete${NC}                       \n\n" "$COMPLETE_BAR"
-
-if [[ "$CURSOR_HIDDEN" == true && -t 1 ]]; then
-    printf '\033[?25h'
-    CURSOR_HIDDEN=false
-fi
-
-# ==============================================================================
-# REPORT AGGREGATION & PRESENTATION
-# ==============================================================================
-TOTAL_CPU_OPS=0
-for (( w=1; w<=CPU_WORKERS; w++ )); do
-    if [[ -s "${WORK_DIR}/cpu_${w}.log" ]]; then
-        W_OPS=$(cat "${WORK_DIR}/cpu_${w}.log")
-        if [[ "$W_OPS" =~ ^[0-9]+$ ]]; then
-            TOTAL_CPU_OPS=$(( TOTAL_CPU_OPS + W_OPS ))
-        fi
-    fi
-done
-CPU_OPS_SEC=$(( TOTAL_CPU_OPS / DURATION ))
-
-RAM_SPEED="N/A"
-RAM_STATUS="Unverified"
-if [[ -s "${WORK_DIR}/ram.log" ]]; then
-    IFS='|' read -r RAM_SPEED RAM_INT < "${WORK_DIR}/ram.log"
-    [[ "$RAM_INT" == "True" ]] && RAM_STATUS="Zero Bitflips (Verified)" || RAM_STATUS="Integrity Exception"
-fi
-
-SSD_WRITE="N/A"
-SSD_READ="N/A"
-if [[ -s "${WORK_DIR}/ssd.log" ]]; then
-    IFS='|' read -r SSD_WRITE SSD_READ < "${WORK_DIR}/ssd.log"
-fi
-
-GPU_DESC="Disabled"
-GPU_MFLOPS="N/A"
-if [[ "$ENABLE_GPU" == true && -s "${WORK_DIR}/gpu.log" ]]; then
-    IFS='|' read -r GPU_DESC GPU_MFLOPS < "${WORK_DIR}/gpu.log"
-fi
-
-cleanup
-
-printf "${C_BORDER}┌────────────────────────────────────────────────────────────────────────┐${NC}\n"
-printf "${C_BORDER}│${NC}  ${BOLD}${C_SUCCESS}AUDITED PERFORMANCE TELEMETRY REPORT${NC}                                  ${C_BORDER}│${NC}\n"
-printf "${C_BORDER}├────────────────────────────────────────────────────────────────────────┤${NC}\n"
-printf "${C_BORDER}│${NC}  ${C_MUTED}CPU Throughput     :${NC} ${C_VALUE}%-15s${NC} ${C_MUTED}(~%s ops/sec FPU+SHA)${NC}\n" \
-    "${TOTAL_CPU_OPS} cycles" "${CPU_OPS_SEC}"
-printf "${C_BORDER}│${NC}  ${C_MUTED}RAM Bandwidth      :${NC} ${C_VALUE}%-15s${NC} ${C_MUTED}(%s MB buffer │ %s)${NC}\n" \
-    "${RAM_SPEED} MB/s" "${RAM_MB}" "${RAM_STATUS}"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Physical SSD Write :${NC} ${C_VALUE}%-15s${NC} ${C_MUTED}(Direct I/O uncached)${NC}\n" \
-    "${SSD_WRITE} MB/s"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Physical SSD Read  :${NC} ${C_VALUE}%-15s${NC} ${C_MUTED}(Direct I/O uncached)${NC}\n" \
-    "${SSD_READ} MB/s"
-if [[ "$ENABLE_GPU" == true ]]; then
-printf "${C_BORDER}│${NC}  ${C_MUTED}GPU Architecture   :${NC} %-50.50s ${C_BORDER}│${NC}\n" "${GPU_DESC}"
-printf "${C_BORDER}│${NC}  ${C_MUTED}Matrix Compute Rate:${NC} ${C_VALUE}%-15s${NC} ${C_MUTED}(Sustained GFLOPS vector)${NC}\n" \
-    "${GPU_MFLOPS} MFLOPS"
 else
-printf "${C_BORDER}│${NC}  ${C_MUTED}GPU Acceleration   :${NC} ${C_WARN}%-50.50s${NC} ${C_BORDER}│${NC}\n" "Bypassed via -n"
+    GPU_SKIP_REASON="${GPU_SKIP_REASON}"
 fi
-printf "${C_BORDER}├────────────────────────────────────────────────────────────────────────┤${NC}\n"
-printf "${C_BORDER}│${NC}  ${DIM}Suite: v%s │ Operator: %s │ Security Override: %s${NC}\n" \
-    "$VERSION" "$(whoami)" "$( [[ "$SECURITY_OVERRIDE" == true ]] && echo "ACTIVE" || echo "INACTIVE" )"
-printf "${C_BORDER}└────────────────────────────────────────────────────────────────────────┘${NC}\n\n"
+
+# ==============================================================================
+# FINAL REPORT
+# ==============================================================================
+printf '\n%s%sDIAGNOSTIC REPORT%s\n' "$C_BORDER" "$BOLD" "$NC"
+printf '%sCPU SHA-256 throughput :%s %s hashes/s | %s MiB/s | %s (%s s)\n' \
+    "$C_MUTED" "$NC" "$CPU_HASH_RATE" "$CPU_THROUGHPUT" "$CPU_STATUS" "$CPU_ELAPSED"
+printf '%sRAM pattern check      :%s %s | %s MB per buffer | %s MiB/s effective copy traffic | %s passes\n' \
+    "$C_MUTED" "$NC" "$RAM_STATUS" "$RAM_MB" "$RAM_THROUGHPUT" "$RAM_PASSES"
+printf '%sStorage write          :%s %s MiB/s (%s)\n' \
+    "$C_MUTED" "$NC" "$SSD_WRITE_RATE" "$SSD_STATUS"
+printf '%sStorage read           :%s %s MiB/s | read-back: %s\n' \
+    "$C_MUTED" "$NC" "$SSD_READ_RATE" "$SSD_VERIFICATION"
+printf '%sMetal GPU              :%s %s\n' "$C_MUTED" "$NC" "$GPU_STATUS"
+if [[ "$GPU_STATUS" == "PASS" ]]; then
+    printf '%sGPU device              :%s %s\n' "$C_MUTED" "$NC" "$GPU_DEVICE"
+    printf '%sGPU compute             :%s %s GFLOP/s effective | %s dispatches\n' \
+        "$C_MUTED" "$NC" "$GPU_GFLOPS" "$GPU_DISPATCHES"
+elif [[ "$GPU_STATUS" != "PASS" ]]; then
+    printf '%sGPU note                :%s %s\n' "$C_MUTED" "$NC" "$GPU_SKIP_REASON"
+fi
+printf '%sThermal indicator       :%s %s\n' "$C_MUTED" "$NC" "$THERMAL_STATUS"
+printf '%sStorage cache policy    :%s F_NOCACHE requested; this is not physical NAND measurement\n' "$C_MUTED" "$NC"
+printf '%sTest mode               :%s Sequential; bounded; temporary files removed on exit\n' "$C_MUTED" "$NC"
+
+if [[ "$FAILED" == true ]]; then
+    printf '\n%sOne or more tests failed. Do not interpret missing metrics as zero performance.%s\n' "$C_DANGER" "$NC"
+    exit 1
+fi
+
+printf '\n%sAll available tests completed. Results are local diagnostics, not standardized scores.%s\n' "$C_SUCCESS" "$NC"
+exit 0
